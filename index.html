@@ -230,6 +230,7 @@ const NEURAL=(()=>{
  const emit=()=>listeners.forEach(f=>{try{f()}catch(e){}});
  function actx(){if(!ctx){const C=window.AudioContext||window.webkitAudioContext;if(!C)return null;ctx=new C()}if(ctx.state==='suspended')ctx.resume().catch(()=>{});return ctx}
  ['pointerdown','keydown','touchstart'].forEach(ev=>addEventListener(ev,()=>{if(on){actx();start()}},{capture:true,passive:true}));
+ if(on){const go=()=>setTimeout(start,300);document.readyState==='complete'?go():addEventListener('load',go,{once:true})}
  const dev=(()=>{const n=navigator,ua=n.userAgent||'',touch=(n.maxTouchPoints||0)>1,ios=/iPhone|iPad|iPod/.test(ua)||(/Macintosh/.test(ua)&&touch);return{ios,mobile:ios||/Android|Mobi/i.test(ua),webkit:ios||/Apple/.test(n.vendor||'')}})();
  function fail(e,msg){console.warn('Doğal ses kullanılamıyor ('+e.name+'):',msg);e.state='error';e.msg=String(msg||'');try{e.w&&e.w.terminate()}catch(x){}e.w=null;for(const r of e.q.values())r(null);e.q.clear();emit()}
  function done(e,id,a,sr){const r=e.q.get(id);if(!r)return;e.q.delete(id);r(a?{a,sr}:null)}
@@ -241,7 +242,9 @@ const NEURAL=(()=>{
      else if(d.type==='ready'){e.state='ready';e.pct=100;emit()}
      else if(d.type==='audio')done(e,d.id,d.audio,d.sampleRate);
      else if(d.type==='error'){if(d.stage==='init'||d.broken)fail(e,d.message);else done(e,d.id,null)}};
-    e.w.postMessage({type:'init',modelBase:'https://huggingface.co/ozgurguler/ahenk-cep-tr/resolve/main/onnx/',pyBase:BASE+'ahenk/py/',variant:'f16',ep:'auto',device:dev,maxThreads:0,front:'js'});
+    // Model dosyaları depoda (ses/ahenk/models/) varsa oradan, yoksa Hugging Face'ten yüklenir (okul ağı HF'yi engelliyorsa yerel kopya kullanılır)
+    const HF='https://huggingface.co/ozgurguler/ahenk-cep-tr/resolve/main/onnx/',LOC=BASE+'ahenk/models/';
+    fetch(LOC+'ahenk-cep.json',{method:'HEAD',cache:'no-store'}).then(r=>r.ok?LOC:HF).catch(()=>HF).then(mb=>{if(!e.w)return;e.base=mb;e.w.postMessage({type:'init',modelBase:mb,pyBase:BASE+'ahenk/py/',variant:'f16',ep:'wasm',device:dev,maxThreads:0,front:'js'})});
    }else{e.w=new Worker(BASE+'antalia-worker.js',{type:'module'});
     e.w.onmessage=ev=>{const d=ev.data||{};
      if(d.type==='progress'&&d.total){e.pct=Math.round(d.loaded/d.total*100);emit()}
@@ -258,22 +261,31 @@ const NEURAL=(()=>{
  const ready=g=>on&&!!E[g]&&E[g].state==='ready';
  // Konuşur ve true döner; model hazır değilse false döner (çağıran tarayıcı sesini kullanır).
  // onend('end') bitince, onend('fail') üretim başarısız olursa çağrılır.
- function play(text,o,onend){o=o||{};if(!on||!/^tr/i.test(o.lang||'tr'))return false;const g=o.g==='m'?'m':o.g==='f'?'f':VOX.narrator();if(!ready(g))return false;
-  stop();const my=cur={stopped:false};const sp=Math.max(.75,Math.min(1.25,(o.rate||1)*(o.age==='old'?.92:1)));
+ const waiters={f:[],m:[]};
+ function whenReady(g,ms){return new Promise(res=>{if(ready(g))return res(true);if(E[g].state==='error')return res(false);const w={res};waiters[g].push(w);w.t=setTimeout(()=>{waiters[g]=waiters[g].filter(x=>x!==w);res(false)},ms)})}
+ function flush(g){const L=waiters[g];waiters[g]=[];L.forEach(w=>{clearTimeout(w.t);w.res(ready(g))})}
+ listeners.push(()=>{for(const g of ['f','m'])if(E[g].state==='ready'||E[g].state==='error')flush(g)});
+ function play(text,o,onend){o=o||{};if(!on||!/^tr/i.test(o.lang||'tr'))return false;const g=o.g==='m'?'m':o.g==='f'?'f':VOX.narrator();if(E[g].state==='error')return false;
+  if(E[g].state==='idle')start();
+  stop();const my=cur={stopped:false};
+  if(!ready(g)){busy(true);whenReady(g,60000).then(ok=>{if(my.stopped)return;if(!ok){my.stopped=true;onend&&onend('fail');return}run(g,text,o,onend,my)});return true}
+  run(g,text,o,onend,my);return true}
+ function busy(v){try{const b=document.getElementById('nvBadge');if(b&&v){b.textContent='🔊 Doğal ses hazırlanıyor… %'+Math.round((E.f.pct+E.m.pct)/2);b.style.display='block'}}catch(e){}}
+ function run(g,text,o,onend,my){const sp=Math.max(.75,Math.min(1.25,(o.rate||1)*(o.age==='old'?.92:1)));
   synth(g,String(text),sp).then(v=>{if(my.stopped)return;if(!v){my.stopped=true;onend&&onend('fail');return}
    const c=actx();if(!c){my.stopped=true;onend&&onend('fail');return}
    const b=c.createBuffer(1,v.a.length,v.sr);b.getChannelData(0).set(v.a);
    const sN=c.createBufferSource(),gn=c.createGain();sN.buffer=b;if(o.age==='child')sN.playbackRate.value=1.06;gn.gain.value=o.vol==null?1:o.vol;sN.connect(gn);gn.connect(c.destination);
-   sN.onended=()=>{if(cur===my&&!my.stopped){my.stopped=true;onend&&onend('end')}};src=sN;sN.start()});
-  return true}
+   sN.onended=()=>{if(cur===my&&!my.stopped){my.stopped=true;onend&&onend('end')}};src=sN;sN.start()})}
  function prefetch(text,o){o=o||{};const g=o.g==='m'?'m':o.g==='f'?'f':VOX.narrator();if(ready(g)&&/^tr/i.test(o.lang||'tr'))synth(g,String(text),Math.max(.75,Math.min(1.25,(o.rate||1)*(o.age==='old'?.92:1))))}
  function stop(){if(cur)cur.stopped=true;cur=null;try{src&&src.stop()}catch(e){}src=null}
+ function retry(){for(const g of ['f','m'])if(E[g].state==='error'){E[g].state='idle';E[g].msg=''}start();emit()}
  function setOn(v){on=!!v&&can;try{localStorage.setItem('anit_neural',on?'1':'0')}catch(e){}if(on)start();else stop();emit()}
  function status(){if(!can)return location.protocol==='file:'?'Dosya doğrudan açıldığı için doğal sesler kapalı. Sayfayı GitHub Pages adresinden açınca çalışır.':'Bu tarayıcı doğal sesleri desteklemiyor.';
   if(!on)return 'Doğal sesler kapalı; tarayıcının kendi sesi kullanılıyor.';
-  const t=k=>{const e=E[k];return(k==='f'?'👩 ':'👨 ')+e.name+': '+(e.state==='ready'?'hazır ✓':e.state==='loading'?'yükleniyor %'+e.pct:e.state==='error'?'kullanılamıyor (tarayıcı sesi devrede)':'ilk dokunuşta yüklenecek')};
+  const t=k=>{const e=E[k];return(k==='f'?'👩 ':'👨 ')+e.name+': '+(e.state==='ready'?'hazır ✓':e.state==='loading'?'yükleniyor %'+e.pct:e.state==='error'?'yüklenemedi ('+e.msg.slice(0,90)+') — tarayıcı sesi kullanılıyor':'bekliyor')};
   return t('f')+' • '+t('m')}
- return{play,prefetch,stop,start,setOn,ready,status,can,E,get on(){return on},onChange:f=>listeners.push(f)};
+ return{play,prefetch,stop,start,setOn,retry,ready,status,can,E,get on(){return on},onChange:f=>listeners.push(f)};
 })();
 const stops=[
 {name:'Barış Parkı ve Tandoğan Girişi',short:'Barış Parkı',x:AY.start+6,z:AY.z,yaw:Math.PI/2,info:'Anıtkabir, Rasattepe üzerinde Barış Parkı ile çevrilidir. Parkta 104 türden yaklaşık 48.500 ağaç ve süs bitkisi bulunur. Tandoğan girişinden gelen ziyaretçi, 26 basamaklı geniş merdivenle Aslanlı Yol\'a çıkar; 26 basamağın Büyük Taarruz\'un başladığı 26 Ağustos 1922\'yi simgelediği kabul edilir.',q:'Aslanlı Yol\'a çıkan merdiven kaç basamaklıdır?',a:['26','42','12'],correct:0},
@@ -335,9 +347,10 @@ function voxPanel(){const st=$('settings');if(!st)return;let bx=$('voxBox');if(!
  const hasM=vs.some(v=>VOX.cls(v)==='m'),hasF=vs.some(v=>VOX.cls(v)==='f');
  let note=vs.length?'Bu cihazda '+vs.length+' Türkçe ses bulundu'+(hasF?' • kadın sesi var':'')+(hasM?' • erkek sesi var':'')+'.':'Bu cihazda Türkçe ses bulunamadı; tarayıcının varsayılan sesi kullanılır.';
  if(vs.length&&!hasM)note+=' Erkek Türkçe ses bulunamadığı için erkek karakterler kalınlaştırılmış sesle konuşur. Gerçek erkek sesi için Windows\'ta Ayarlar › Zaman ve dil › Konuşma bölümünden Türkçe ses paketi (Tolga) ekleyin veya sayfayı Microsoft Edge ile açın (Ahmet sesi).';
- bx.innerHTML='<b>🗣 Konuşmacı sesleri</b>'+'<div class="nvBox"><label class="nvRow"><input type="checkbox" id="nvOn" '+(NEURAL.on?'checked':'')+(NEURAL.can?'':' disabled')+'> <span><b>Doğal Türkçe sesler</b> (yapay zekâ, cihazda çalışır)</span></label><small id="nvStat">'+E(NEURAL.status())+'</small><small class="nvCred">Kadın: <a href="https://huggingface.co/ozgurguler/ahenk-cep-tr" target="_blank" rel="noopener">Ahenk Cep</a> (Özgür Güler, CC BY 4.0) • Erkek: <a href="https://huggingface.co/cloud0day3/antalia-mini" target="_blank" rel="noopener">Antalia-2 Mini</a> (PatientDesk AI, Apache-2.0). Bu sesler yapaydır. İlk kullanımda yaklaşık 50 MB indirilir, sonra tarayıcıda saklanır.</small></div>'+'<small>Doğal sesler hazır değilse ya da yabancı dilli rehberlerde tarayıcının sesi kullanılır. '+note+'</small><label for="voxF">👩 Kadın karakterlerin sesi</label><select id="voxF">'+opt('f')+'</select><label for="voxM">👨 Erkek karakterlerin sesi</label><select id="voxM">'+opt('m')+'</select><div class="seg" style="margin-top:8px"><button id="voxTF" type="button">👩 Kadın sesi dene</button><button id="voxTM" type="button">👨 Erkek sesi dene</button></div>';
+ bx.innerHTML='<b>🗣 Konuşmacı sesleri</b>'+'<div class="nvBox"><label class="nvRow"><input type="checkbox" id="nvOn" '+(NEURAL.on?'checked':'')+(NEURAL.can?'':' disabled')+'> <span><b>Doğal Türkçe sesler</b> (yapay zekâ, cihazda çalışır)</span></label><small id="nvStat">'+E(NEURAL.status())+'</small><button id="nvRetry" type="button" style="margin-top:6px">↻ Doğal sesleri yeniden yükle</button><small class="nvCred">Kadın: <a href="https://huggingface.co/ozgurguler/ahenk-cep-tr" target="_blank" rel="noopener">Ahenk Cep</a> (Özgür Güler, CC BY 4.0) • Erkek: <a href="https://huggingface.co/cloud0day3/antalia-mini" target="_blank" rel="noopener">Antalia-2 Mini</a> (PatientDesk AI, Apache-2.0). Bu sesler yapaydır. İlk kullanımda yaklaşık 50 MB indirilir, sonra tarayıcıda saklanır.</small></div>'+'<small>Doğal sesler hazır değilse ya da yabancı dilli rehberlerde tarayıcının sesi kullanılır. '+note+'</small><label for="voxF">👩 Kadın karakterlerin sesi</label><select id="voxF">'+opt('f')+'</select><label for="voxM">👨 Erkek karakterlerin sesi</label><select id="voxM">'+opt('m')+'</select><div class="seg" style="margin-top:8px"><button id="voxTF" type="button">👩 Kadın sesi dene</button><button id="voxTM" type="button">👨 Erkek sesi dene</button></div>';
  $('voxF').onchange=e=>{VOX.setOv('f',e.target.value);VOX.speak('Merhaba, ben Zeynep Öğretmen.',{g:'f'})};
  $('voxM').onchange=e=>{VOX.setOv('m',e.target.value);VOX.speak('Merhaba, ben Er Hasan.',{g:'m'})};
+ $('nvRetry').onclick=()=>{NEURAL.retry();message('Doğal sesler yeniden yükleniyor…')};
  $('nvOn').onchange=e=>{NEURAL.setOn(e.target.checked);message(e.target.checked?'Doğal Türkçe sesler açıldı. Modeller yükleniyor…':'Doğal sesler kapatıldı.')};
  $('voxTF').onclick=()=>VOX.speak('Merhaba, ben Zeynep Öğretmen. Tören Meydanı\'na hoş geldin.',{g:'f'});
  $('voxTM').onclick=()=>VOX.speak('Merhaba, ben Er Hasan. Aslanlı Yol\'a hoş geldin.',{g:'m'})}
@@ -1215,7 +1228,7 @@ function say(t,o,done){{const tt=trx(t);if(LANG!=='tr'&&tt!==t)o=Object.assign({
  const fb=()=>{if(tok!==spTok)return;if(!window.speechSynthesis){setTimeout(fin,Math.min(9000,t.length*55+900));return}const u=VOX.utter(t,vo);u.onend=fin;u.onerror=fin;speechSynthesis.speak(u);setTimeout(fin,t.length*95+4000)};
  if(!S.sound){setTimeout(fin,Math.min(9000,t.length*55+900));return}
  // Doğal ses (Ahenk Cep / Antalia-2 Mini) hazırsa onu kullan; üretim başarısız olursa tarayıcı sesine dön
- if(NEURAL.play(t,vo,r=>{r==='fail'?fb():fin()})){setTimeout(fin,t.length*95+30000);return}
+ if(NEURAL.play(t,vo,r=>{r==='fail'?fb():fin()})){setTimeout(fin,t.length*95+75000);return}
  fb()}
 // ---- görsel yardımcılar
 const grp=new T.Group();scene.add(grp);
